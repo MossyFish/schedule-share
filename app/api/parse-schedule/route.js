@@ -50,8 +50,12 @@ export async function POST(request) {
 
   // OpenRouter fronts whichever model OPENROUTER_MODEL names with one
   // OpenAI-compatible endpoint, so swapping providers later is an env var
-  // change, not a rewrite of this route.
-  const model = process.env.OPENROUTER_MODEL || "google/gemini-2.5-flash";
+  // change, not a rewrite of this route. Defaults to a :free vision model —
+  // usable at a $0 balance, no card — since paid models fail outright with
+  // no credits behind the key. The free lineup rotates on OpenRouter's own
+  // schedule; if this one's retired, swap in another from
+  // openrouter.ai/collections/free-models that lists image input support.
+  const model = process.env.OPENROUTER_MODEL || "inclusionai/ling-3.0-flash-vl:free";
   const url = "https://openrouter.ai/api/v1/chat/completions";
 
   let orRes;
