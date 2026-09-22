@@ -23,9 +23,9 @@ export async function POST(request) {
     return NextResponse.json({ error: "Sign in required." }, { status: 401 });
   }
 
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = process.env.OPENROUTER_API_KEY;
   if (!apiKey) {
-    return NextResponse.json({ error: "Gemini API key not configured on the server." }, { status: 500 });
+    return NextResponse.json({ error: "OpenRouter API key not configured on the server." }, { status: 500 });
   }
 
   let form;
@@ -48,44 +48,62 @@ export async function POST(request) {
     return NextResponse.json({ error: "Couldn't read that image file. Try a different one." }, { status: 400 });
   }
 
-  const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+  // OpenRouter fronts whichever model OPENROUTER_MODEL names with one
+  // OpenAI-compatible endpoint, so swapping providers later is an env var
+  // change, not a rewrite of this route.
+  const model = process.env.OPENROUTER_MODEL || "google/gemini-2.5-flash";
+  const url = "https://openrouter.ai/api/v1/chat/completions";
 
-  let geminiRes;
+  let orRes;
   try {
-    geminiRes = await fetch(url, {
+    orRes = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+        // OpenRouter's own dashboard attributes usage by these; harmless to
+        // send, not required.
+        "HTTP-Referer": process.env.NEXT_PUBLIC_SITE_URL || "https://schedule-share.vercel.app",
+        "X-Title": "Schedule Share",
+      },
       body: JSON.stringify({
-        contents: [
+        model,
+        messages: [
           {
-            parts: [{ text: PROMPT }, { inline_data: { mime_type: mimeType, data: base64 } }],
+            role: "user",
+            content: [
+              { type: "text", text: PROMPT },
+              { type: "image_url", image_url: { url: `data:${mimeType};base64,${base64}` } },
+            ],
           },
         ],
-        generationConfig: { responseMimeType: "application/json", maxOutputTokens: 8192 },
+        max_tokens: 8192,
+        // No response_format: it maps to differently-strict JSON modes across
+        // the providers OpenRouter can route to, some of which reject a
+        // top-level array. The prompt already demands JSON-only, and the
+        // fallback regex below catches everything short of that.
       }),
     });
   } catch (e) {
-    return NextResponse.json({ error: "Couldn't reach Gemini." }, { status: 502 });
+    return NextResponse.json({ error: "Couldn't reach OpenRouter." }, { status: 502 });
   }
 
-  if (!geminiRes.ok) {
-    const errText = await geminiRes.text().catch(() => "");
+  if (!orRes.ok) {
+    const errText = await orRes.text().catch(() => "");
     return NextResponse.json(
-      { error: "Gemini request failed (" + geminiRes.status + "): " + errText.slice(0, 300) },
+      { error: "OpenRouter request failed (" + orRes.status + "): " + errText.slice(0, 300) },
       { status: 502 }
     );
   }
 
   let data;
   try {
-    data = await geminiRes.json();
+    data = await orRes.json();
   } catch (e) {
-    return NextResponse.json({ error: "Gemini sent back something unreadable. Please try again." }, { status: 502 });
+    return NextResponse.json({ error: "OpenRouter sent back something unreadable. Please try again." }, { status: 502 });
   }
-  const text =
-    data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
-  const finishReason = data?.candidates?.[0]?.finishReason;
+  const text = data?.choices?.[0]?.message?.content || "";
+  const finishReason = data?.choices?.[0]?.finish_reason;
 
   let parsed;
   try {
@@ -101,7 +119,10 @@ export async function POST(request) {
     }
   }
   if (!Array.isArray(parsed)) {
-    const hint = finishReason === "MAX_TOKENS"
+    // OpenAI-style finish reasons, which is what every provider behind
+    // OpenRouter's chat completions endpoint reports, Gemini included now
+    // that it's reached through here rather than called directly.
+    const hint = finishReason === "length"
       ? "That schedule had too many classes to read in one pass. Try cropping the screenshot to fewer days at a time."
       : "Couldn't read a schedule from that image. Try a clearer or less cluttered screenshot.";
     return NextResponse.json({ error: hint }, { status: 422 });
