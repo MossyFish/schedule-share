@@ -1165,7 +1165,6 @@ export function mountApp(root) {
 
   function openAddExamsModal() {
     openModal("Add Assessment Schedule",
-      '<p class="hint" style="margin:0 0 12px;font-size:12px;">On Odyssey, open Assessment Schedule, select the whole page (Ctrl+A), copy, and paste it here. Rows without a date yet (like finals) are skipped. Re-pasting later updates them.</p>' +
       '<div class="field"><textarea id="exam-text" rows="6" style="width:100%;resize:vertical;" placeholder="Paste from Odyssey"></textarea></div>' +
       '<p class="hint" id="exam-count" style="margin:0;"></p>',
       [
