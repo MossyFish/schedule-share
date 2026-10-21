@@ -21,7 +21,6 @@ import {
   where,
   orderBy,
   limit,
-  runTransaction,
 } from "firebase/firestore";
 
 var DOW_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -242,6 +241,10 @@ export function mountApp(root) {
     var diffWeeks = Math.round((mondayOf(date) - mondayOf(anchor)) / (7 * 86400000));
     return (((diffWeeks % 2) + 2) % 2) === 0 ? "A" : "B";
   }
+  function isoDate(d) { return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0"); }
+  /** One-off events (midterms, quizzes) carry a `date`; they only show on that exact day. */
+  function dateMatches(e, date) { return !e.date || e.date === isoDate(date); }
+  function keepOneOffs(events) { return ((S.mySchedule && S.mySchedule.events) || []).filter(function (e) { return e.date; }).concat(events); }
   function fmtDateLabel(date) { return date.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" }); }
   function fmtTime(hhmm) {
     var p = hhmm.split(":"); var h = +p[0]; var m = p[1];
@@ -558,19 +561,13 @@ export function mountApp(root) {
     try {
       var cred = await createUserWithEmailAndPassword(auth, syntheticEmail(id), password);
       var uid = cred.user.uid;
-      await runTransaction(db, async function (tx) {
-        var counterRef = doc(db, "meta/counters");
-        var counterSnap = await tx.get(counterRef);
-        var next = (counterSnap.exists() && counterSnap.data().nextUserId) || 0;
-        tx.set(counterRef, { nextUserId: next + 1 }, { merge: true });
-        var accountData = {
-          displayName: name,
-          userId: String(next).padStart(4, "0"),
-          createdAt: new Date().toISOString(),
-        };
-        if (university) accountData.university = university;
-        tx.set(doc(db, "accounts/" + uid), accountData);
-      });
+      var accountData = {
+        displayName: name,
+        userId: crypto.randomUUID(),
+        createdAt: new Date().toISOString(),
+      };
+      if (university) accountData.university = university;
+      await setDoc(doc(db, "accounts/" + uid), accountData);
       await setDoc(doc(db, "profiles/" + uid), { nicknames: {}, createdAt: new Date().toISOString() });
       loginAs(uid, name);
     } catch (e) {
@@ -874,6 +871,11 @@ export function mountApp(root) {
     officeHoursBtn.style.width = "100%";
     officeHoursBtn.onclick = openAddOfficeHoursModal;
     uploadSec.appendChild(officeHoursBtn);
+    var examsBtn = el("button", "btn btn-outline btn-sm", "+ Add Assessment Schedule");
+    examsBtn.style.marginTop = "8px";
+    examsBtn.style.width = "100%";
+    examsBtn.onclick = openAddExamsModal;
+    uploadSec.appendChild(examsBtn);
 
     var todaySec = $("#sec-today");
     todaySec.innerHTML = "";
@@ -888,7 +890,7 @@ export function mountApp(root) {
       var today = todayDate.getDay();
       var myAnchor = S.mySchedule.alternatingAnchor;
       var todays = S.mySchedule.events.filter(function (e) {
-        if (e.day !== today) return false;
+        if (e.day !== today || !dateMatches(e, todayDate)) return false;
         if (e.week) return weekLabelForDate(todayDate, myAnchor) === e.week;
         return true;
       }).sort(function (a, b) { return toMin(a.start) - toMin(b.start); });
@@ -902,7 +904,7 @@ export function mountApp(root) {
           var r = el("div", "status-row today-tile");
           r.innerHTML = '<span class="swatch" style="background:' + subjectColorVar(e.title) + '"></span><div><p>' + esc(e.title) +
             '</p><p class="muted">' + fmtTime(e.start) + ' – ' + fmtTime(e.end) + (e.location ? " · " + esc(e.location) : "") + '</p></div>';
-          r.onclick = function () { e.isManual ? openEditOfficeHoursModal(e) : showClassMutuals(e); };
+          r.onclick = function () { e.isExam ? openExamModal(e) : e.isManual ? openEditOfficeHoursModal(e) : showClassMutuals(e); };
           list.appendChild(r);
         });
         todaySec.appendChild(list);
@@ -928,7 +930,7 @@ export function mountApp(root) {
     var day = now.getDay();
     var mins = now.getHours() * 60 + now.getMinutes();
     return !events.some(function (e) {
-      return e.day === day && mins >= toMin(e.start) - FREE_NOW_BUFFER_MIN && mins < toMin(e.end) + FREE_NOW_BUFFER_MIN;
+      return e.day === day && dateMatches(e, now) && mins >= toMin(e.start) - FREE_NOW_BUFFER_MIN && mins < toMin(e.end) + FREE_NOW_BUFFER_MIN;
     });
   }
 
@@ -1081,13 +1083,140 @@ export function mountApp(root) {
     ]);
   }
 
+  // ---------------- pasted midterms / quizzes ----------------
+  var MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+  var DATE_RES = [
+    { re: /\b(\d{4})-(\d{1,2})-(\d{1,2})\b/, f: function (m) { return [+m[1], +m[2] - 1, +m[3]]; } },
+    { re: /\b(?:(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*,?\s+)?(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?\b/i, f: function (m) { return [m[3] ? +m[3] : null, MONTHS[m[1].toLowerCase()], +m[2]]; } },
+    { re: /\b(\d{1,2})(?:st|nd|rd|th)?\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?(?:,?\s+(\d{4}))?\b/i, f: function (m) { return [m[3] ? +m[3] : null, MONTHS[m[2].toLowerCase()], +m[1]]; } },
+  ];
+  var TIME_RE = /(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\.?|\b(\d{1,2}):(\d{2})\b/gi;
+
+  function parseTimes(str) {
+    var out = []; var m;
+    TIME_RE.lastIndex = 0;
+    while ((m = TIME_RE.exec(str))) {
+      var h, min;
+      if (m[3]) {
+        h = +m[1] % 12; min = m[2] ? +m[2] : 0;
+        if (m[3].toLowerCase() === "p") h += 12;
+      } else { h = +m[4]; min = +m[5]; }
+      if (h > 23 || min > 59) continue;
+      out.push({ text: m[0], hhmm: String(h).padStart(2, "0") + ":" + String(min).padStart(2, "0") });
+    }
+    return out;
+  }
+
+  function addMinutes(hhmm, mins) {
+    var t = Math.min(toMin(hhmm) + mins, 23 * 60 + 59);
+    return String(Math.floor(t / 60)).padStart(2, "0") + ":" + String(t % 60).padStart(2, "0");
+  }
+
+  /** One row of Odyssey's Assessment Schedule: "MATH 137 Quiz 1 <tab> 50 minutes <tab> 2026-09-21 17:30–18:20 <tab> MC 1085 <tab> C-22". Rows still "TBA" have no date and are skipped. */
+  function parseOdysseyRow(raw) {
+    var w = /(\d{4})-(\d{2})-(\d{2})\s+(\d{1,2}:\d{2})\s*[–—-]\s*(\d{1,2}:\d{2})/.exec(raw);
+    if (!w) return null;
+    var head = raw.slice(0, w.index);
+    var dur = /\s+\d+\s+(?:hours?|minutes?)\b/.exec(head);
+    var title = (dur ? head.slice(0, dur.index) : head.split(/\t|\s{2,}/)[0]).replace(/\s+/g, " ").trim();
+    if (!title) return null;
+    var room = raw.slice(w.index + w[0].length).trim().split(/\t|\s{2,}/)[0].replace(/\s+[A-Z]{1,2}-\d+.*$/, "").trim();
+    if (/^tba$/i.test(room)) room = "";
+    var pad = function (t) { return t.length === 4 ? "0" + t : t; };
+    var date = new Date(+w[1], +w[2] - 1, +w[3]);
+    return { day: date.getDay(), date: isoDate(date), start: pad(w[4]), end: pad(w[5]), title: title.slice(0, 80), location: shortenLocation(room).slice(0, 80), isExam: true };
+  }
+
+  /** Reads pasted Odyssey rows (one per line, or title on one line and date/time on the next). */
+  function parseExamText(text) {
+    var now = new Date();
+    var out = []; var prevTitle = "";
+    text.split(/\r\n|\n|\r/).forEach(function (raw) {
+      var od = parseOdysseyRow(raw);
+      if (od) { out.push(od); return; }
+      var line = raw.replace(/\s+/g, " ").trim();
+      if (!line) return;
+      var date = null; var rest = line;
+      for (var i = 0; i < DATE_RES.length && !date; i++) {
+        var m = DATE_RES[i].re.exec(line);
+        if (!m) continue;
+        var p = DATE_RES[i].f(m);
+        var y = p[0];
+        if (y === null) {
+          y = now.getFullYear();
+          if (new Date(y, p[1], p[2]) < addDays(now, -180)) y++;
+        }
+        date = new Date(y, p[1], p[2]);
+        rest = line.replace(m[0], " ");
+      }
+      if (!date) { prevTitle = line; return; }
+      var times = parseTimes(rest);
+      times.forEach(function (t) { rest = rest.replace(t.text, " "); });
+      var title = rest.replace(/[\t|,;–—-]+\s*$/g, "").replace(/^[\s|,;–—-]+/, "").replace(/\s*[–—-]\s*$/, "").replace(/\s+/g, " ").trim();
+      if (!title || !/[A-Za-z]/.test(title)) title = prevTitle;
+      if (!title || !times.length) return;
+      var start = times[0].hhmm;
+      var end = times[1] && toMin(times[1].hhmm) > toMin(start) ? times[1].hhmm : addMinutes(start, 60);
+      var day = date.getDay();
+      out.push({ day: day, date: isoDate(date), start: start, end: end, title: title.slice(0, 80), location: "", isExam: true });
+    });
+    return out;
+  }
+
+  function openAddExamsModal() {
+    openModal("Add Assessment Schedule",
+      '<p class="hint" style="margin:0 0 12px;font-size:12px;">On Odyssey, open Assessment Schedule, select the whole page (Ctrl+A), copy, and paste it here. Rows without a date yet (like finals) are skipped. Re-pasting later updates them.</p>' +
+      '<div class="field"><textarea id="exam-text" rows="6" style="width:100%;resize:vertical;" placeholder="Paste from Odyssey"></textarea></div>' +
+      '<p class="hint" id="exam-count" style="margin:0;"></p>',
+      [
+        { label: "Add", cls: "btn-primary", onClick: async function () {
+            var found = parseExamText($("#exam-text").value);
+            if (!found.length) { toast("Couldn't find any dated assessments in that text."); return; }
+            var stamp = Date.now().toString(36);
+            found.forEach(function (e, i) { e.id = "ex-" + stamp + i; });
+            var seen = {};
+            found.forEach(function (e) { seen[e.title.toLowerCase() + "|" + e.date] = true; });
+            var events = ((S.mySchedule && S.mySchedule.events) || []).filter(function (x) {
+              return !(x.isExam && seen[x.title.toLowerCase() + "|" + x.date]);
+            }).concat(found);
+            var source = (S.mySchedule && S.mySchedule.source) || "manual";
+            try {
+              await Db.doc("schedules/" + S.me.id).set({ events: events, source: source, updatedAt: new Date().toISOString() });
+              toast(found.length + (found.length === 1 ? " assessment added." : " assessments added."));
+              closeModal();
+            } catch (e) { toast("Couldn't save — try again."); }
+          } },
+        { label: "Cancel", cls: "btn-ghost", onClick: closeModal },
+      ]);
+    var ta = $("#exam-text");
+    ta.oninput = function () {
+      var n = parseExamText(ta.value).length;
+      $("#exam-count").textContent = ta.value.trim() ? (n + (n === 1 ? " assessment found." : " assessments found.")) : "";
+    };
+  }
+
+  function openExamModal(ev) {
+    var when = new Date(ev.date + "T00:00:00").toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" });
+    openModal(esc(ev.title), '<p class="hint" style="margin:0;">' + esc(when) + " · " + fmtTime(ev.start) + " – " + fmtTime(ev.end) + "</p>", [
+      { label: "Remove", cls: "btn-primary", onClick: async function () {
+          var events = ((S.mySchedule && S.mySchedule.events) || []).filter(function (x) { return x.id !== ev.id; });
+          try {
+            await Db.doc("schedules/" + S.me.id).update({ events: events, updatedAt: new Date().toISOString() });
+            toast("Removed.");
+            closeModal();
+          } catch (e) { toast("Couldn't remove — try again."); }
+        } },
+      { label: "Close", cls: "btn-ghost", onClick: closeModal },
+    ]);
+  }
+
   async function handleIcs(file) {
     setBusy(true, "Reading calendar file…");
     try {
       var text = await file.text();
       var events = parseICS(text);
       if (!events.length) { toast("Couldn't find any events in that file."); setBusy(false); return; }
-      await Db.doc("schedules/" + S.me.id).set({ events: events, source: "ics", updatedAt: new Date().toISOString() });
+      await Db.doc("schedules/" + S.me.id).set({ events: keepOneOffs(events), source: "ics", updatedAt: new Date().toISOString() });
       toast("Schedule updated — " + events.length + " classes loaded.");
     } catch (e) {
       toast("Couldn't read that file. Make sure it's a valid .ics export.");
@@ -1110,7 +1239,7 @@ export function mountApp(root) {
       if (!res.ok) throw new Error(body.error || "Failed to read image.");
       var events = body.events || [];
       if (!events.length) { toast("Couldn't read any classes from that image — try a clearer screenshot."); setBusy(false); return; }
-      await Db.doc("schedules/" + S.me.id).set({ events: events, source: "screenshot", updatedAt: new Date().toISOString() });
+      await Db.doc("schedules/" + S.me.id).set({ events: keepOneOffs(events), source: "screenshot", updatedAt: new Date().toISOString() });
       toast("Schedule updated — " + events.length + " classes loaded.");
     } catch (e) {
       toast((e && e.message) || "Couldn't read that screenshot. Try again or use a .ics file instead.");
@@ -1163,7 +1292,7 @@ export function mountApp(root) {
       }
       eventsA.forEach(function (e) { e.week = "A"; });
       eventsB.forEach(function (e) { e.week = "B"; });
-      var events = eventsA.concat(eventsB);
+      var events = keepOneOffs(eventsA.concat(eventsB));
       await Db.doc("schedules/" + S.me.id).set({
         events: events, source: "screenshot-alternating", alternatingAnchor: anchorDateStr, updatedAt: new Date().toISOString(),
       });
@@ -1399,7 +1528,7 @@ export function mountApp(root) {
   function sameClass(a, b) {
     var norm = function (s) { return String(s || "").trim().toLowerCase(); };
     var normLoc = function (s) { return norm(shortenLocation(s)); };
-    return a.day === b.day && a.start === b.start && a.end === b.end &&
+    return a.day === b.day && (a.date || "") === (b.date || "") && a.start === b.start && a.end === b.end &&
       norm(a.title) === norm(b.title) && normLoc(a.location) === normLoc(b.location);
   }
 
@@ -1618,7 +1747,7 @@ export function mountApp(root) {
     var day = date.getDay();
     var col = el("div", "personcol " + cls);
     events.filter(function (e) {
-      if (e.day !== day) return false;
+      if (e.day !== day || !dateMatches(e, date)) return false;
       if (e.week) return weekLabelForDate(date, anchor) === e.week;
       return true;
     }).forEach(function (e) {
@@ -1633,7 +1762,7 @@ export function mountApp(root) {
       box.innerHTML = '<span class="t">' + esc(e.title) + '</span>' +
         (e.location ? '<span class="l">' + esc(shortenLocation(e.location)) + "</span>" : "") +
         '<span class="time">' + fmtTime(e.start) + "–" + fmtTime(e.end) + "</span>";
-      box.onclick = (isMine && e.isManual) ? function () { openEditOfficeHoursModal(e); } : function () { showClassMutuals(e); };
+      box.onclick = (isMine && e.isExam) ? function () { openExamModal(e); } : (isMine && e.isManual) ? function () { openEditOfficeHoursModal(e); } : function () { showClassMutuals(e); };
       col.appendChild(box);
     });
     return col;
