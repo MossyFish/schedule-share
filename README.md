@@ -31,7 +31,12 @@ A schedule can be added two ways:
   (`app/api/parse-schedule/route.js`) that calls the Gemini API to read the
   image and return the same structured class list.
 
-Reuploading a schedule replaces the old one completely.
+Schedules are kept per term (Fall 2026 and Winter 2027 for now, listed in
+`TERMS` at the top of `app/appLogic.js`). Pick the term on the My Schedule tab
+before uploading; reuploading replaces only that term. Weekly classes show on
+dates inside their term's lecture range, and dated events like midterms show on
+their own day. In the calendar you can step a day or week at a time (arrow
+keys work too), jump back to today, or pick a term from the dropdown.
 
 Once two people share their schedules with each other, they show up as a
 mutual share and either can open a comparison: a day view (like Google

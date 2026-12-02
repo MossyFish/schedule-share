@@ -12,13 +12,6 @@ service cloud.firestore {
       allow write: if request.auth != null && request.auth.uid == uid;
     }
 
-    // Shared app metadata — currently just the 4-digit user ID counter,
-    // incremented in a transaction at signup. Low-stakes, so any signed-in
-    // user may read/update it.
-    match /meta/{id} {
-      allow read, write: if request.auth != null;
-    }
-
     // Private per-user settings (nicknames). Never readable by anyone else.
     match /profiles/{uid} {
       allow read, write: if request.auth != null && request.auth.uid == uid;

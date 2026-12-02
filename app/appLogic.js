@@ -27,6 +27,16 @@ var DOW_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 var DOW_FULL = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 var BYDAY_TO_NUM = { SU: 0, MO: 1, TU: 2, WE: 3, TH: 4, FR: 5, SA: 6 };
 
+/** Terms a schedule can be uploaded for. Fall 2026 lives in the schedule doc's
+ *  top-level fields (where every schedule was stored before terms existed);
+ *  later terms live under `terms.<id>`. Weekly classes show from `start` to
+ *  `classesEnd` (lectures); `end` covers the exam period too. Dated one-offs
+ *  (midterms, exams) show on their own date whatever the term. */
+var TERMS = [
+  { id: "F2026", label: "Fall 2026", start: "2026-09-08", classesEnd: "2026-12-08", end: "2026-12-23", legacy: true },
+  { id: "W2027", label: "Winter 2027", start: "2027-01-05", classesEnd: "2027-04-07", end: "2027-04-24" },
+];
+
 var UNIVERSITIES = [
   "University of Waterloo", "University of Toronto", "McMaster University", "Queen's University",
   "Western University", "York University", "University of Ottawa", "Carleton University",
@@ -124,6 +134,7 @@ export function mountApp(root) {
     pickMode: false,
     pickSelected: [],
     freeNowExpanded: false,
+    uploadTerm: null, // term the My Schedule tab is showing / uploading to
   };
   var unsubs = [];
   var compareUnsubs = [];
@@ -242,9 +253,100 @@ export function mountApp(root) {
     return (((diffWeeks % 2) + 2) % 2) === 0 ? "A" : "B";
   }
   function isoDate(d) { return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0"); }
-  /** One-off events (midterms, quizzes) carry a `date`; they only show on that exact day. */
-  function dateMatches(e, date) { return !e.date || e.date === isoDate(date); }
-  function keepOneOffs(events) { return ((S.mySchedule && S.mySchedule.events) || []).filter(function (e) { return e.date; }).concat(events); }
+  function keepOneOffs(termId, events) { return myTermEvents(termId).filter(function (e) { return e.date; }).concat(events); }
+  /** The term whose lectures are running on `date`, or null (break, exam period). */
+  function classTermForDate(date) {
+    var t = termForDate(date); var iso = isoDate(date);
+    return t && iso <= t.classesEnd ? t : null;
+  }
+  function termById(id) { return TERMS.find(function (t) { return t.id === id; }) || TERMS[0]; }
+  function termForDate(date) {
+    var iso = isoDate(date);
+    return TERMS.find(function (t) { return iso >= t.start && iso <= t.end; }) || null;
+  }
+  /** The term in session today, else the next one coming up, else the last one. */
+  function defaultTermId() {
+    var t = termForDate(new Date());
+    if (t) return t.id;
+    var iso = isoDate(new Date());
+    var next = TERMS.find(function (x) { return x.start > iso; });
+    return (next || TERMS[TERMS.length - 1]).id;
+  }
+  function parseIso(iso) { var p = iso.split("-"); return new Date(+p[0], +p[1] - 1, +p[2]); }
+  /** Where to land when switching to a term: today if it's in that term, else its first weekday. */
+  function termEntryDate(termId) {
+    var t = termById(termId);
+    var today = new Date(); today.setHours(0, 0, 0, 0);
+    var tt = termForDate(today);
+    if (tt && tt.id === t.id) return today;
+    var d = parseIso(t.start);
+    while (d.getDay() === 0 || d.getDay() === 6) d = addDays(d, 1);
+    return d;
+  }
+  function termData(sched, termId) {
+    if (!sched) return null;
+    var t = termById(termId);
+    if (t.legacy) {
+      if (!sched.events) return null;
+      return { events: sched.events, source: sched.source, alternatingAnchor: sched.alternatingAnchor, updatedAt: sched.updatedAt };
+    }
+    return (sched.terms && sched.terms[termId]) || null;
+  }
+  function termEvents(sched, termId) { var d = termData(sched, termId); return (d && d.events) || []; }
+  function allEventsOf(sched) {
+    return TERMS.reduce(function (acc, t) { return acc.concat(termEvents(sched, t.id)); }, []);
+  }
+  /** Every event that happens on `date`: that term's weekly classes plus any dated one-offs. */
+  function eventsOnDate(sched, date) {
+    var iso = isoDate(date), day = date.getDay();
+    var out = allEventsOf(sched).filter(function (e) { return e.date === iso; });
+    var term = classTermForDate(date);
+    if (!term) return out;
+    var d = termData(sched, term.id);
+    if (!d || !d.events) return out;
+    d.events.forEach(function (e) {
+      if (e.date || e.day !== day) return;
+      if (e.week && weekLabelForDate(date, d.alternatingAnchor) !== e.week) return;
+      out.push(e);
+    });
+    return out;
+  }
+  function myTermEvents(termId) { return termEvents(S.mySchedule, termId); }
+  /** Writes one term of my schedule, leaving the other terms untouched. */
+  async function saveMyTerm(termId, data) {
+    var now = new Date().toISOString();
+    var termObj = { events: data.events || [], source: data.source || "manual", updatedAt: now };
+    if (data.alternatingAnchor) termObj.alternatingAnchor = data.alternatingAnchor;
+    var full = Object.assign({}, S.mySchedule || {});
+    if (termById(termId).legacy) {
+      delete full.events; delete full.source; delete full.alternatingAnchor;
+      Object.assign(full, termObj);
+    } else {
+      full.terms = Object.assign({}, full.terms || {});
+      full.terms[termId] = termObj;
+    }
+    full.updatedAt = now;
+    await Db.doc("schedules/" + S.me.id).set(full);
+  }
+  /** Saves a new event list for a term, keeping its source and alternating-week anchor. */
+  function patchMyTerm(termId, events) {
+    var d = termData(S.mySchedule, termId) || {};
+    return saveMyTerm(termId, { events: events, source: d.source, alternatingAnchor: d.alternatingAnchor });
+  }
+  function replaceMyEvent(id, replacement) {
+    var t = TERMS.find(function (x) { return myTermEvents(x.id).some(function (e) { return e.id === id; }); });
+    if (!t) return Promise.reject(new Error("not found"));
+    var evs = myTermEvents(t.id)
+      .map(function (e) { return e.id === id ? replacement : e; })
+      .filter(Boolean);
+    return patchMyTerm(t.id, evs);
+  }
+  function fmtRange(a, b) {
+    var sameMonth = a.getMonth() === b.getMonth();
+    var left = a.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    var right = sameMonth ? String(b.getDate()) : b.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    return left + "–" + right;
+  }
   function fmtDateLabel(date) { return date.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" }); }
   function fmtTime(hhmm) {
     var p = hhmm.split(":"); var h = +p[0]; var m = p[1];
@@ -797,7 +899,7 @@ export function mountApp(root) {
       card.innerHTML = "<p><b>" + esc(name) + "</b> shared their class schedule with you.</p>";
       var actions = el("div", "notif-actions");
       if (S.sharesFrom.has(n.from)) {
-        var shareBack = el("button", "btn btn-shared btn-sm", "Shared ✓");
+        var shareBack = el("button", "btn btn-shared btn-sm", "Shared");
         shareBack.onclick = function () { unshareWith(n.from); };
       } else {
         var shareBack = el("button", "btn btn-primary btn-sm", "Share back");
@@ -827,87 +929,103 @@ export function mountApp(root) {
   }
 
   // ---------- Schedule tab ----------
-  function renderScheduleTab() {
-    var uploadSec = $("#sec-upload");
-    uploadSec.innerHTML = '<div class="sec-head"><h3>Your schedule</h3></div>';
-    var card = el("div", "card");
+  var ICON_IMAGE = '<svg viewBox="0 0 24 24" fill="none"><rect x="3" y="4" width="18" height="16" rx="2" stroke="currentColor" stroke-width="1.6"/><circle cx="8.5" cy="9.5" r="1.4" fill="currentColor"/><path d="M3 16.5l5-5 3.5 3.5 3-3 6.5 6.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>';
+  var ICON_CAL = '<svg viewBox="0 0 24 24" fill="none"><rect x="3.5" y="5" width="17" height="15" rx="2" stroke="currentColor" stroke-width="1.6"/><path d="M3.5 10h17M8 3v4M16 3v4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
+  var ICON_ALT = '<svg viewBox="0 0 24 24" fill="none"><rect x="3" y="4" width="7.5" height="16" rx="1.5" stroke="currentColor" stroke-width="1.6"/><rect x="13.5" y="4" width="7.5" height="16" rx="1.5" stroke="currentColor" stroke-width="1.6"/></svg>';
+  var SOURCE_TEXT = { ics: "a Google Calendar file", screenshot: "a screenshot", "screenshot-alternating": "two alternating-week screenshots", manual: "entries you added" };
 
-    if (S.mySchedule && S.mySchedule.events && S.mySchedule.events.length) {
+  function buildTermSwitch(current, onPick) {
+    var sw = el("div", "term-switch");
+    sw.setAttribute("role", "tablist");
+    TERMS.forEach(function (t) {
+      var b = el("button", t.id === current ? "active" : "", esc(t.label));
+      b.setAttribute("role", "tab");
+      b.setAttribute("aria-selected", t.id === current ? "true" : "false");
+      b.onclick = function () { onPick(t.id); };
+      sw.appendChild(b);
+    });
+    return sw;
+  }
+
+  function renderScheduleTab() {
+    if (!S.uploadTerm) S.uploadTerm = defaultTermId();
+    var term = termById(S.uploadTerm);
+    var data = termData(S.mySchedule, term.id);
+    var hasTerm = !!(data && data.events && data.events.length);
+
+    var uploadSec = $("#sec-upload");
+    uploadSec.innerHTML = "";
+    var head = el("div", "sec-head", "<h3>Your schedule</h3>");
+    uploadSec.appendChild(head);
+    uploadSec.appendChild(buildTermSwitch(term.id, function (id) { S.uploadTerm = id; renderScheduleTab(); }));
+
+    var card = el("div", "card");
+    if (hasTerm) {
+      var classCount = data.events.filter(function (e) { return !e.date; }).length;
       var row = el("div", "status-row");
-      row.innerHTML = '<div style="flex:1;min-width:0"><p class="loaded-text">Schedule loaded <span class="muted">· from ' +
-        (S.mySchedule.source === "ics" ? "Google Calendar file" : "screenshot") + '</span></p></div>';
-      var replaceIcon = el("button", "pencil", '<svg viewBox="0 0 24 24" fill="none"><path d="M17.5 3.5a2.12 2.12 0 013 3L9 18 4 19l1-5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/></svg>');
-      replaceIcon.title = "Replace schedule";
-      replaceIcon.onclick = openUploadModal;
-      row.appendChild(replaceIcon);
+      row.innerHTML = '<div style="flex:1;min-width:0"><p class="loaded-text">' + esc(term.label) + '</p><p class="muted">' +
+        classCount + (classCount === 1 ? " class" : " classes") + " from " + esc(SOURCE_TEXT[data.source] || "an upload") + "</p></div>";
+      var replaceBtn = el("button", "btn btn-ghost btn-sm", "Replace");
+      replaceBtn.onclick = openUploadModal;
+      row.appendChild(replaceBtn);
       card.appendChild(row);
-      var viewFullBtn = el("button", "btn btn-primary btn-sm", "View full schedule");
-      viewFullBtn.style.marginTop = "12px";
+      var viewFullBtn = el("button", "btn btn-primary", "Open " + esc(term.label) + " calendar");
+      viewFullBtn.style.marginTop = "14px";
       viewFullBtn.style.width = "100%";
-      viewFullBtn.onclick = openMySchedule;
+      viewFullBtn.onclick = function () { openMySchedule(term.id); };
       card.appendChild(viewFullBtn);
     } else {
-      var grid = el("div", "upload-grid");
-      var t1 = el("div", "upload-tile",
-        '<div class="chip"><svg viewBox="0 0 24 24" fill="none"><rect x="3" y="4" width="18" height="14" rx="2" stroke="currentColor" stroke-width="1.7"/><circle cx="8.5" cy="9" r="1.3" fill="currentColor" stroke="none"/><path d="M3 15.5l4.5-4.5 3 3L15.5 9l5.5 5.5" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/></svg></div>' +
-        "<span>Upload screenshot</span><small>Upload screenshot of schedule</small>");
-      var t2 = el("div", "upload-tile",
-        '<div class="chip"><svg viewBox="0 0 24 24" fill="none"><rect x="4" y="5" width="16" height="15" rx="2" stroke="currentColor" stroke-width="1.7"/><path d="M4 9.5H20" stroke="currentColor" stroke-width="1.7"/><path d="M8 3v4M16 3v4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></div>' +
-        "<span>Upload .ics file</span><small>From Google Calendar</small>");
-      var t3 = el("div", "upload-tile upload-tile-wide",
-        '<div class="chip"><svg viewBox="0 0 24 24" fill="none"><rect x="3" y="4" width="8" height="16" rx="2" stroke="currentColor" stroke-width="1.7"/><rect x="13" y="4" width="8" height="16" rx="2" stroke="currentColor" stroke-width="1.7"/><path d="M7 9v2M17 9v2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></div>' +
-        "<span>Alternating Weekly Schedule</span><small>Two screenshots, one per alternating week</small>");
-      t1.onclick = function () { $("#file-shot").click(); };
-      t2.onclick = function () { $("#file-ics").click(); };
-      t3.onclick = openAlternatingUploadModal;
-      grid.appendChild(t1); grid.appendChild(t2); grid.appendChild(t3);
-      card.appendChild(grid);
+      card.appendChild(el("p", "card-lede", "Add your " + esc(term.label) + " classes from"));
+      var list = el("div", "upload-list");
+      var opts = [
+        { icon: ICON_IMAGE, text: "A screenshot of your timetable", go: function () { $("#file-shot").click(); } },
+        { icon: ICON_CAL, text: "An .ics file from Google Calendar", go: function () { $("#file-ics").click(); } },
+        { icon: ICON_ALT, text: "Two screenshots, for weeks that alternate", go: openAlternatingUploadModal },
+      ];
+      opts.forEach(function (o) {
+        var b = el("button", "upload-row", o.icon + "<span>" + o.text + "</span>");
+        b.onclick = o.go;
+        list.appendChild(b);
+      });
+      card.appendChild(list);
     }
     uploadSec.appendChild(card);
     ensureHiddenFileInputs();
 
-    var officeHoursBtn = el("button", "btn btn-outline btn-sm", "+ Add office hours");
-    officeHoursBtn.style.marginTop = "10px";
-    officeHoursBtn.style.width = "100%";
+    var extras = el("div", "extras-row");
+    var officeHoursBtn = el("button", "btn btn-ghost btn-sm", "Add office hours");
     officeHoursBtn.onclick = openAddOfficeHoursModal;
-    uploadSec.appendChild(officeHoursBtn);
-    var examsBtn = el("button", "btn btn-outline btn-sm", "+ Add Assessment Schedule");
-    examsBtn.style.marginTop = "8px";
-    examsBtn.style.width = "100%";
+    var examsBtn = el("button", "btn btn-ghost btn-sm", "Paste assessment schedule");
     examsBtn.onclick = openAddExamsModal;
-    uploadSec.appendChild(examsBtn);
+    extras.appendChild(officeHoursBtn); extras.appendChild(examsBtn);
+    uploadSec.appendChild(extras);
 
     var todaySec = $("#sec-today");
     todaySec.innerHTML = "";
-    if (S.mySchedule && S.mySchedule.events && S.mySchedule.events.length) {
-      var head = el("div", "sec-head");
-      head.innerHTML = "<h3>Today</h3><span>" + new Date().toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" }) + "</span>";
-      todaySec.appendChild(head);
+    if (allEventsOf(S.mySchedule).length) {
+      var thead = el("div", "sec-head");
+      thead.innerHTML = "<h3>Today</h3><span>" + new Date().toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" }) + "</span>";
+      todaySec.appendChild(thead);
       var freeNowSlot = el("div", "free-now-slot");
       todaySec.appendChild(freeNowSlot);
       renderFreeNowWidget(freeNowSlot);
-      var todayDate = new Date();
-      var today = todayDate.getDay();
-      var myAnchor = S.mySchedule.alternatingAnchor;
-      var todays = S.mySchedule.events.filter(function (e) {
-        if (e.day !== today || !dateMatches(e, todayDate)) return false;
-        if (e.week) return weekLabelForDate(todayDate, myAnchor) === e.week;
-        return true;
-      }).sort(function (a, b) { return toMin(a.start) - toMin(b.start); });
+      var todays = eventsOnDate(S.mySchedule, new Date()).sort(function (a, b) { return toMin(a.start) - toMin(b.start); });
       if (!todays.length) {
         var emptyCard = el("div", "card");
-        emptyCard.appendChild(el("p", "empty-note", "No classes today!"));
+        emptyCard.appendChild(el("p", "empty-note", classTermForDate(new Date()) ? "No classes today." : termForDate(new Date()) ? "Lectures are over. Only exams you've added show here." : "No term running today."));
         todaySec.appendChild(emptyCard);
       } else {
-        var list = el("div", "tile-list");
+        var tl = el("div", "tile-list");
         todays.forEach(function (e) {
-          var r = el("div", "status-row today-tile");
-          r.innerHTML = '<span class="swatch" style="background:' + subjectColorVar(e.title) + '"></span><div><p>' + esc(e.title) +
-            '</p><p class="muted">' + fmtTime(e.start) + ' – ' + fmtTime(e.end) + (e.location ? " · " + esc(e.location) : "") + '</p></div>';
+          var r = el("button", "status-row today-tile");
+          r.innerHTML = '<span class="swatch" style="background:' + subjectColorVar(e.title) + '"></span>' +
+            '<span class="tt-time">' + fmtTime(e.start) + "</span>" +
+            '<span class="tt-main"><span class="tt-title">' + esc(e.title) + "</span>" +
+            (e.location ? '<span class="tt-loc">' + esc(e.location) + "</span>" : "") + "</span>";
           r.onclick = function () { e.isExam ? openExamModal(e) : e.isManual ? openEditOfficeHoursModal(e) : showClassMutuals(e); };
-          list.appendChild(r);
+          tl.appendChild(r);
         });
-        todaySec.appendChild(list);
+        todaySec.appendChild(tl);
       }
     }
   }
@@ -917,20 +1035,19 @@ export function mountApp(root) {
     if (c && Date.now() - c.fetchedAt < FREE_NOW_TTL) return c.events;
     try {
       var snap = await Db.doc("schedules/" + id).get();
-      var events = (snap.exists && snap.data().events) || [];
-      freeNowCache[id] = { events: events, fetchedAt: Date.now() };
-      return events;
+      var sched = snap.exists ? snap.data() : null;
+      freeNowCache[id] = { events: sched, fetchedAt: Date.now() };
+      return sched;
     } catch (e) { return []; }
   }
 
   var FREE_NOW_BUFFER_MIN = 15;
 
-  function isFreeNow(events) {
+  function isFreeNow(sched) {
     var now = new Date();
-    var day = now.getDay();
     var mins = now.getHours() * 60 + now.getMinutes();
-    return !events.some(function (e) {
-      return e.day === day && dateMatches(e, now) && mins >= toMin(e.start) - FREE_NOW_BUFFER_MIN && mins < toMin(e.end) + FREE_NOW_BUFFER_MIN;
+    return !eventsOnDate(sched, now).some(function (e) {
+      return mins >= toMin(e.start) - FREE_NOW_BUFFER_MIN && mins < toMin(e.end) + FREE_NOW_BUFFER_MIN;
     });
   }
 
@@ -1005,7 +1122,7 @@ export function mountApp(root) {
   }
 
   function openUploadModal() {
-    openModal("Replace your schedule", '<p class="hint" style="margin:0;">Choose a new screenshot or .ics file to overwrite your current schedule.</p>', [
+    openModal("Replace " + esc(termById(S.uploadTerm).label), '<p class="hint" style="margin:0;">A new upload replaces your ' + esc(termById(S.uploadTerm).label) + ' classes. Other terms stay as they are.</p>', [
       { label: "Screenshot", cls: "btn-primary", onClick: function () { closeModal(); $("#file-shot").click(); } },
       { label: ".ics file", cls: "btn-outline", onClick: function () { closeModal(); $("#file-ics").click(); } },
       { label: "Cancel", cls: "btn-ghost", onClick: closeModal },
@@ -1041,16 +1158,15 @@ export function mountApp(root) {
   }
 
   function openAddOfficeHoursModal() {
-    openModal("Add office hours", officeHoursFormHtml(null), [
+    openModal("Add office hours to " + esc(termById(S.uploadTerm || defaultTermId()).label), officeHoursFormHtml(null), [
       { label: "Add", cls: "btn-primary", onClick: async function () {
           var event = readOfficeHoursForm();
           if (!event) return;
           event.id = "oh-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-          var events = ((S.mySchedule && S.mySchedule.events) || []).concat([event]);
-          var source = (S.mySchedule && S.mySchedule.source) || "manual";
+          var termId = S.uploadTerm || defaultTermId();
           try {
-            await Db.doc("schedules/" + S.me.id).set({ events: events, source: source, updatedAt: new Date().toISOString() });
-            toast("Office hours added.");
+            await patchMyTerm(termId, myTermEvents(termId).concat([event]));
+            toast("Office hours added to " + termById(termId).label + ".");
             closeModal();
           } catch (e) { toast("Couldn't save — try again."); }
         } },
@@ -1064,17 +1180,15 @@ export function mountApp(root) {
           var event = readOfficeHoursForm();
           if (!event) return;
           event.id = existing.id;
-          var events = ((S.mySchedule && S.mySchedule.events) || []).map(function (x) { return x.id === existing.id ? event : x; });
           try {
-            await Db.doc("schedules/" + S.me.id).update({ events: events, updatedAt: new Date().toISOString() });
+            await replaceMyEvent(existing.id, event);
             toast("Office hours updated.");
             closeModal();
           } catch (e) { toast("Couldn't save — try again."); }
         } },
       { label: "Delete", cls: "btn-outline", onClick: async function () {
-          var events = ((S.mySchedule && S.mySchedule.events) || []).filter(function (x) { return x.id !== existing.id; });
           try {
-            await Db.doc("schedules/" + S.me.id).update({ events: events, updatedAt: new Date().toISOString() });
+            await replaceMyEvent(existing.id, null);
             toast("Office hours removed.");
             closeModal();
           } catch (e) { toast("Couldn't remove — try again."); }
@@ -1164,7 +1278,7 @@ export function mountApp(root) {
   }
 
   function openAddExamsModal() {
-    openModal("Add Assessment Schedule",
+    openModal("Paste assessment schedule",
       '<div class="field"><textarea id="exam-text" rows="6" style="width:100%;resize:vertical;" placeholder="Paste from Odyssey"></textarea></div>' +
       '<p class="hint" id="exam-count" style="margin:0;"></p>',
       [
@@ -1173,14 +1287,20 @@ export function mountApp(root) {
             if (!found.length) { toast("Couldn't find any dated assessments in that text."); return; }
             var stamp = Date.now().toString(36);
             found.forEach(function (e, i) { e.id = "ex-" + stamp + i; });
-            var seen = {};
-            found.forEach(function (e) { seen[e.title.toLowerCase() + "|" + e.date] = true; });
-            var events = ((S.mySchedule && S.mySchedule.events) || []).filter(function (x) {
-              return !(x.isExam && seen[x.title.toLowerCase() + "|" + x.date]);
-            }).concat(found);
-            var source = (S.mySchedule && S.mySchedule.source) || "manual";
+            // Each assessment goes with the term its date falls in.
+            var byTerm = {};
+            found.forEach(function (e) {
+              var t = termForDate(parseIso(e.date));
+              var tid = t ? t.id : (S.uploadTerm || defaultTermId());
+              (byTerm[tid] = byTerm[tid] || []).push(e);
+            });
             try {
-              await Db.doc("schedules/" + S.me.id).set({ events: events, source: source, updatedAt: new Date().toISOString() });
+              for (var tid in byTerm) {
+                var seen = {};
+                byTerm[tid].forEach(function (e) { seen[e.title.toLowerCase() + "|" + e.date] = true; });
+                var kept = myTermEvents(tid).filter(function (x) { return !(x.isExam && seen[x.title.toLowerCase() + "|" + x.date]); });
+                await patchMyTerm(tid, kept.concat(byTerm[tid]));
+              }
               toast(found.length + (found.length === 1 ? " assessment added." : " assessments added."));
               closeModal();
             } catch (e) { toast("Couldn't save — try again."); }
@@ -1196,11 +1316,10 @@ export function mountApp(root) {
 
   function openExamModal(ev) {
     var when = new Date(ev.date + "T00:00:00").toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" });
-    openModal(esc(ev.title), '<p class="hint" style="margin:0;">' + esc(when) + " · " + fmtTime(ev.start) + " – " + fmtTime(ev.end) + "</p>", [
+    openModal(esc(ev.title), '<p class="hint" style="margin:0;">' + esc(when) + ", " + fmtTime(ev.start) + "–" + fmtTime(ev.end) + (ev.location ? ", " + esc(ev.location) : "") + "</p>", [
       { label: "Remove", cls: "btn-primary", onClick: async function () {
-          var events = ((S.mySchedule && S.mySchedule.events) || []).filter(function (x) { return x.id !== ev.id; });
           try {
-            await Db.doc("schedules/" + S.me.id).update({ events: events, updatedAt: new Date().toISOString() });
+            await replaceMyEvent(ev.id, null);
             toast("Removed.");
             closeModal();
           } catch (e) { toast("Couldn't remove — try again."); }
@@ -1210,13 +1329,14 @@ export function mountApp(root) {
   }
 
   async function handleIcs(file) {
+    var termId = S.uploadTerm || defaultTermId();
     setBusy(true, "Reading calendar file…");
     try {
       var text = await file.text();
       var events = parseICS(text);
       if (!events.length) { toast("Couldn't find any events in that file."); setBusy(false); return; }
-      await Db.doc("schedules/" + S.me.id).set({ events: keepOneOffs(events), source: "ics", updatedAt: new Date().toISOString() });
-      toast("Schedule updated — " + events.length + " classes loaded.");
+      await saveMyTerm(termId, { events: keepOneOffs(termId, events), source: "ics" });
+      toast(termById(termId).label + " saved, " + events.length + " classes.");
     } catch (e) {
       toast("Couldn't read that file. Make sure it's a valid .ics export.");
     }
@@ -1224,6 +1344,7 @@ export function mountApp(root) {
   }
 
   async function handleScreenshot(file) {
+    var termId = S.uploadTerm || defaultTermId();
     setBusy(true, "Reading your schedule from the image…");
     try {
       var idToken = await auth.currentUser.getIdToken();
@@ -1238,8 +1359,8 @@ export function mountApp(root) {
       if (!res.ok) throw new Error(body.error || "Failed to read image.");
       var events = body.events || [];
       if (!events.length) { toast("Couldn't read any classes from that image — try a clearer screenshot."); setBusy(false); return; }
-      await Db.doc("schedules/" + S.me.id).set({ events: keepOneOffs(events), source: "screenshot", updatedAt: new Date().toISOString() });
-      toast("Schedule updated — " + events.length + " classes loaded.");
+      await saveMyTerm(termId, { events: keepOneOffs(termId, events), source: "screenshot" });
+      toast(termById(termId).label + " saved, " + events.length + " classes.");
     } catch (e) {
       toast((e && e.message) || "Couldn't read that screenshot. Try again or use a .ics file instead.");
     }
@@ -1261,10 +1382,9 @@ export function mountApp(root) {
   }
 
   function openAlternatingUploadModal() {
-    var d = new Date();
-    var iso = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
-    openModal("Alternating weekly schedule",
-      '<p class="hint" style="margin:0 0 12px;">For a schedule that alternates week to week (common for software engineering and McMaster programs). Upload one screenshot for each week — you’ll pick both photos at once.</p>' +
+    var iso = isoDate(termEntryDate(S.uploadTerm || defaultTermId()));
+    openModal("Alternating weeks",
+      '<p class="hint" style="margin:0 0 12px;">For a schedule that alternates week to week (common for software engineering and McMaster programs). Pick one screenshot for each week, both at once.</p>' +
       '<div class="field"><label>A date inside your first photo’s week</label><input id="alt-anchor" type="date" value="' + iso + '"></div>',
       [
         { label: "Choose 2 photos", cls: "btn-primary", onClick: function () {
@@ -1279,6 +1399,7 @@ export function mountApp(root) {
   }
 
   async function handleAlternatingScreenshots(files, anchorDateStr) {
+    var termId = S.uploadTerm || defaultTermId();
     setBusy(true, "Reading week A…");
     try {
       var eventsA = await parseScreenshotImage(files[0]);
@@ -1291,11 +1412,8 @@ export function mountApp(root) {
       }
       eventsA.forEach(function (e) { e.week = "A"; });
       eventsB.forEach(function (e) { e.week = "B"; });
-      var events = keepOneOffs(eventsA.concat(eventsB));
-      await Db.doc("schedules/" + S.me.id).set({
-        events: events, source: "screenshot-alternating", alternatingAnchor: anchorDateStr, updatedAt: new Date().toISOString(),
-      });
-      toast("Alternating schedule updated — " + eventsA.length + " + " + eventsB.length + " classes loaded.");
+      await saveMyTerm(termId, { events: keepOneOffs(termId, eventsA.concat(eventsB)), source: "screenshot-alternating", alternatingAnchor: anchorDateStr });
+      toast(termById(termId).label + " saved, " + eventsA.length + " + " + eventsB.length + " classes.");
     } catch (e) {
       toast((e && e.message) || "Couldn't read those screenshots. Try again.");
     }
@@ -1322,7 +1440,7 @@ export function mountApp(root) {
     var mutualSec = $("#sec-mutual");
     mutualSec.innerHTML = "";
     var head = el("div", "sec-head");
-    head.appendChild(el("div", "sec-head-left", '<h3>Mutual shares</h3><span class="count-badge">' + mutualIds.length + "</span>"));
+    head.appendChild(el("div", "sec-head-left", '<h3>Mutual shares</h3>' + (mutualIds.length ? '<span class="count-badge">' + mutualIds.length + "</span>" : "")));
     if (mutualIds.length) {
       var pickRow = el("div", "pick-row");
       var multiBtn = el("button", "btn btn-outline btn-xs", S.pickMode ? "Cancel" : "Compare multiple");
@@ -1355,7 +1473,6 @@ export function mountApp(root) {
         var picked = S.pickSelected.indexOf(id) !== -1;
         var row = el("div", "person-row mutual-tile" + (picked ? " picked" : ""));
         var avRing = el("div", "avatar-ring");
-        avRing.style.background = "linear-gradient(135deg, var(--cat-" + colorOf(S.me.id, "blue") + "), var(--cat-" + colorOf(id, "pink") + "))";
         var av = paintAvatar(el("div", "avatar a2", esc(initials(displayNameOf(id)))), id, "pink");
         avRing.appendChild(av);
         var uni = universityOf(id);
@@ -1415,7 +1532,8 @@ export function mountApp(root) {
       (a.university ? '<div class="n2">' + esc(a.university) + "</div>" : ""));
     row.appendChild(av); row.appendChild(name);
     if (S.sharesFrom.has(a.id)) {
-      var badge = el("button", "btn btn-shared btn-sm", "Shared ✓");
+      var badge = el("button", "btn btn-shared btn-sm", "Shared");
+      badge.title = "Stop sharing";
       badge.onclick = function () { unshareWith(a.id); };
       row.appendChild(badge);
     } else {
@@ -1450,7 +1568,7 @@ export function mountApp(root) {
   var CLASSMATES_TTL = 30000;
 
   async function computeClassmateIds() {
-    var mine = (S.mySchedule && S.mySchedule.events) || [];
+    var mine = allEventsOf(S.mySchedule);
     var myUni = universityOf(S.me.id);
     if (!mine.length && !myUni) return [];
     if (classmatesCache.ids && Date.now() - classmatesCache.fetchedAt < CLASSMATES_TTL) return classmatesCache.ids;
@@ -1464,7 +1582,7 @@ export function mountApp(root) {
       if (!mine.length) continue;
       try {
         var snap = await Db.doc("schedules/" + a.id).get();
-        var evs = (snap.exists && snap.data().events) || [];
+        var evs = allEventsOf(snap.exists ? snap.data() : null);
         if (evs.some(function (e) { return mine.some(function (m) { return sameClass(e, m); }); })) results.push(a.id);
       } catch (e) { /* skip on error */ }
     }
@@ -1480,12 +1598,12 @@ export function mountApp(root) {
     sec.innerHTML = '<div class="sec-head"><h3>Classmates</h3>' +
       (ids.length ? '<span class="count-badge">' + ids.length + "</span>" : "") + "</div>";
     var card = el("div", "card");
-    var haveSchedule = S.mySchedule && S.mySchedule.events && S.mySchedule.events.length;
+    var haveSchedule = allEventsOf(S.mySchedule).length > 0;
     var haveUni = !!universityOf(S.me.id);
     if (!haveSchedule && !haveUni) {
       card.appendChild(el("p", "empty-note", "Upload your schedule or add your university (in your profile) to see who else on Schedule Share shares a class or school with you."));
     } else if (!ids.length) {
-      card.appendChild(el("p", "empty-note", "No classmates found yet — this updates automatically as more people sign up."));
+      card.appendChild(el("p", "empty-note", "No classmates yet. This fills in as more people sign up."));
     } else {
       ids.forEach(function (id) {
         var a = S.accounts.find(function (x) { return x.id === id; });
@@ -1534,9 +1652,9 @@ export function mountApp(root) {
   function classDetailHtml(classEvent) {
     return '<div class="class-detail">' +
       '<p class="class-detail-time">' + esc(fmtTime(classEvent.start)) + "–" + esc(fmtTime(classEvent.end)) + "</p>" +
-      '<p class="class-detail-sub">' + esc(DOW_FULL[classEvent.day]) +
-      (classEvent.location ? " · " + esc(classEvent.location) : "") +
-      (classEvent.week ? " · Week " + esc(classEvent.week) : "") + "</p>" +
+      '<p class="class-detail-sub">' + esc(DOW_FULL[classEvent.day]) + "s" +
+      (classEvent.location ? " in " + esc(classEvent.location) : "") +
+      (classEvent.week ? ", week " + esc(classEvent.week) : "") + "</p>" +
       "</div>";
   }
 
@@ -1551,17 +1669,15 @@ export function mountApp(root) {
       var id = mutualIds[i];
       try {
         var snap = await Db.doc("schedules/" + id).get();
-        var evs = (snap.exists && snap.data().events) || [];
+        var evs = allEventsOf(snap.exists ? snap.data() : null);
         if (evs.some(function (e) { return sameClass(e, classEvent); })) matches.push(id);
       } catch (e) { /* skip on error */ }
     }
-    var myColor = colorOf(S.me.id, "blue");
     var body = detail + (matches.length
       ? matches.map(function (id) {
           var c = colorOf(id, "pink");
-          return '<div class="person-row"><div class="avatar-ring" style="background:linear-gradient(135deg, var(--cat-' + myColor + '), var(--cat-' + c + '))">' +
-            '<div class="avatar a2" style="background:var(--cat-' + c + '-soft);color:var(--cat-' + c + ')">' + esc(initials(displayNameOf(id))) +
-            '</div></div><div class="name"><div class="n1">' + esc(nicknameOf(id)) + "</div></div></div>";
+          return '<div class="person-row"><div class="avatar sm" style="background:var(--cat-' + c + '-soft);color:var(--cat-' + c + ')">' + esc(initials(displayNameOf(id))) +
+            '</div><div class="name"><div class="n1">' + esc(nicknameOf(id)) + "</div></div></div>";
         }).join("")
       : '<p class="empty-note" style="padding:0;">None of your mutual friends share this class.</p>');
     openModal(esc(classEvent.title), body, [{ label: "Close", cls: "btn-ghost", onClick: closeModal }]);
@@ -1578,8 +1694,8 @@ export function mountApp(root) {
     return { startMin: startMin, endMin: endMin };
   }
 
-  function openMySchedule() {
-    S.compare = { kind: "solo", targetIds: [], mode: "week", viewDate: new Date() };
+  function openMySchedule(termId) {
+    S.compare = { kind: "solo", targetIds: [], mode: "week", viewDate: termEntryDate(termId || defaultTermId()) };
     $("#app").style.display = "none";
     $("#compare").style.display = "flex";
     root.classList.add("comparing");
@@ -1666,22 +1782,18 @@ export function mountApp(root) {
   }
 
   function buildCompareSeries() {
-    var mine = (S.mySchedule && S.mySchedule.events) || [];
-    var myAnchor = S.mySchedule && S.mySchedule.alternatingAnchor;
-    if (S.compare.kind === "solo") return [{ events: mine, cls: "you", label: "You", isMine: true, anchor: myAnchor }];
+    var mine = S.mySchedule;
+    if (S.compare.kind === "solo") return [{ sched: mine, cls: "you", label: "You", isMine: true }];
     if (S.compare.kind === "pair") {
       var theirSchedule = S.compare.schedules[S.compare.targetIds[0]];
-      var theirs = (theirSchedule && theirSchedule.events) || [];
       return [
-        { events: mine, cls: "cat-" + colorOf(S.me.id, "blue"), label: "You", isMine: true, anchor: myAnchor },
-        { events: theirs, cls: "cat-" + colorOf(S.compare.targetIds[0], "pink"), label: nicknameOf(S.compare.targetIds[0]), isMine: false, anchor: theirSchedule && theirSchedule.alternatingAnchor },
+        { sched: mine, cls: "cat-" + colorOf(S.me.id, "blue"), label: "You", isMine: true },
+        { sched: theirSchedule, cls: "cat-" + colorOf(S.compare.targetIds[0], "pink"), label: nicknameOf(S.compare.targetIds[0]), isMine: false },
       ];
     }
-    var out = [{ events: mine, cls: MULTI_COLORS[0], label: "You", isMine: true, anchor: myAnchor }];
+    var out = [{ sched: mine, cls: MULTI_COLORS[0], label: "You", isMine: true }];
     S.compare.targetIds.forEach(function (id, i) {
-      var sched = S.compare.schedules[id];
-      var evs = (sched && sched.events) || [];
-      out.push({ events: evs, cls: MULTI_COLORS[i + 1] || "cat-gray", label: nicknameOf(id), isMine: false, anchor: sched && sched.alternatingAnchor });
+      out.push({ sched: S.compare.schedules[id], cls: MULTI_COLORS[i + 1] || "cat-gray", label: nicknameOf(id), isMine: false });
     });
     return out;
   }
@@ -1701,18 +1813,111 @@ export function mountApp(root) {
     body.innerHTML = "";
     var series = buildCompareSeries();
     var bySubject = S.compare.kind === "solo";
-    var allEvents = series.reduce(function (acc, s) { return acc.concat(s.events); }, []);
+    var allEvents = series.reduce(function (acc, s) { return acc.concat(allEventsOf(s.sched)); }, []);
     if (!allEvents.length) {
       var msg = S.compare.kind === "solo" ? "You haven't uploaded a schedule yet." : "Nobody in this comparison has uploaded a schedule yet.";
       body.innerHTML = '<p class="empty-note" style="padding:20px 16px;">' + msg + "</p>";
       return;
     }
     var axis = computeAxis(allEvents);
+    body.appendChild(buildCalToolbar());
+    var note = buildTermNote(series);
+    if (note) body.appendChild(note);
     if (S.compare.mode === "day") {
       renderDayView(body, axis, series, S.compare.viewDate, bySubject);
     } else {
       renderWeekView(body, axis, series, bySubject);
     }
+  }
+
+  function stepView(dir) {
+    if (!S.compare) return;
+    var d = S.compare.viewDate;
+    if (S.compare.mode === "week") {
+      S.compare.viewDate = addDays(d, 7 * dir);
+    } else {
+      d = addDays(d, dir);
+      while (d.getDay() === 0 || d.getDay() === 6) d = addDays(d, dir); // classes never meet on weekends
+      S.compare.viewDate = d;
+    }
+    renderCompareBody();
+  }
+
+  /** Term picker, prev / next, the date or week shown, and a way back to today. */
+  function buildCalToolbar() {
+    var bar = el("div", "cal-toolbar");
+    var viewDate = S.compare.viewDate;
+    var viewTerm = termForDate(viewDate);
+
+    var sel = el("select", "term-select");
+    sel.setAttribute("aria-label", "Term");
+    sel.innerHTML = (viewTerm ? "" : '<option value="" selected>Between terms</option>') +
+      TERMS.map(function (t) {
+        return '<option value="' + t.id + '"' + (viewTerm && viewTerm.id === t.id ? " selected" : "") + ">" + esc(t.label) + "</option>";
+      }).join("");
+    sel.onchange = function () { if (sel.value) { S.compare.viewDate = termEntryDate(sel.value); renderCompareBody(); } };
+    bar.appendChild(sel);
+
+    var nav = el("div", "cal-nav");
+    var unit = S.compare.mode === "week" ? "week" : "day";
+    var prev = el("button", "daynav-arrow", '<svg viewBox="0 0 24 24" fill="none"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>');
+    var next = el("button", "daynav-arrow", '<svg viewBox="0 0 24 24" fill="none"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>');
+    prev.setAttribute("aria-label", "Previous " + unit);
+    next.setAttribute("aria-label", "Next " + unit);
+    prev.onclick = function () { stepView(-1); };
+    next.onclick = function () { stepView(1); };
+    var labelText;
+    if (S.compare.mode === "week") {
+      var mon = mondayOf(viewDate);
+      labelText = fmtRange(mon, addDays(mon, 4));
+    } else {
+      labelText = viewDate.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+    }
+    var label = el("button", "daynav-label", esc(labelText));
+    label.title = "Jump to a date";
+    label.onclick = openDateJumpModal;
+    nav.appendChild(prev); nav.appendChild(label); nav.appendChild(next);
+    bar.appendChild(nav);
+
+    var showingToday = S.compare.mode === "week"
+      ? sameDate(mondayOf(viewDate), mondayOf(new Date()))
+      : sameDate(viewDate, new Date());
+    var todayBtn = el("button", "btn btn-ghost btn-sm today-btn", "Today");
+    todayBtn.disabled = showingToday;
+    todayBtn.onclick = function () { S.compare.viewDate = new Date(); renderCompareBody(); };
+    bar.appendChild(todayBtn);
+    return bar;
+  }
+
+  /** Says plainly when the dates on screen have no term, or someone has no schedule for this term. */
+  function buildTermNote(series) {
+    var probe = S.compare.mode === "week" ? addDays(mondayOf(S.compare.viewDate), 2) : S.compare.viewDate;
+    var viewTerm = termForDate(probe);
+    if (!viewTerm) {
+      return el("p", "cal-note", "No term runs on these dates, so only dated events like exams show here.");
+    }
+    if (!classTermForDate(probe)) {
+      return el("p", "cal-note", esc(viewTerm.label) + " lectures are over, so only exams and other dated events show here.");
+    }
+    var missing = series.filter(function (s) { return !termEvents(s.sched, viewTerm.id).length; });
+    if (!missing.length) return null;
+    var note = el("div", "cal-note");
+    var mineMissing = missing.some(function (s) { return s.isMine; });
+    var others = missing.filter(function (s) { return !s.isMine; }).map(function (s) { return s.label; });
+    var parts = [];
+    if (mineMissing) parts.push("You haven't added " + viewTerm.label + " yet.");
+    if (others.length) parts.push(others.join(" and ") + (others.length === 1 ? " hasn't" : " haven't") + " added " + viewTerm.label + " yet.");
+    note.appendChild(el("span", "", esc(parts.join(" "))));
+    if (mineMissing) {
+      var add = el("button", "linkbtn", "Add yours");
+      add.onclick = function () {
+        S.uploadTerm = viewTerm.id;
+        closeCompare();
+        switchTab("schedule");
+      };
+      note.appendChild(add);
+    }
+    return note;
   }
 
   function buildHourLabels(axis, pxPerMin) {
@@ -1742,14 +1947,9 @@ export function mountApp(root) {
     return gl;
   }
 
-  function buildPersonCol(events, date, axis, pxPerMin, cls, bySubject, isMine, anchor) {
-    var day = date.getDay();
+  function buildPersonCol(sched, date, axis, pxPerMin, cls, bySubject, isMine) {
     var col = el("div", "personcol " + cls);
-    events.filter(function (e) {
-      if (e.day !== day || !dateMatches(e, date)) return false;
-      if (e.week) return weekLabelForDate(date, anchor) === e.week;
-      return true;
-    }).forEach(function (e) {
+    eventsOnDate(sched, date).forEach(function (e) {
       var s = toMin(e.start), en = Math.max(toMin(e.end), s + 15);
       var top = (s - axis.startMin) * pxPerMin;
       var minHeight = 16;
@@ -1774,8 +1974,7 @@ export function mountApp(root) {
     var line = el("div", "now-line");
     line.style.top = ((mins - axis.startMin) * pxPerMin) + "px";
     var myColor = colorOf(S.me.id, "blue");
-    line.style.setProperty("--nowline-c1", "var(--cat-" + myColor + "-soft)");
-    line.style.setProperty("--nowline-c2", "var(--cat-" + myColor + ")");
+    line.style.setProperty("--nowline-c", "var(--cat-" + myColor + ")");
     return line;
   }
 
@@ -1783,14 +1982,13 @@ export function mountApp(root) {
     var pxPerMin = 0.85;
     var isToday = sameDate(viewDate, new Date());
     var wrap = el("div", "daywrap");
-    wrap.appendChild(buildDayNav(viewDate, isToday));
 
     var grid = el("div", "daygrid");
     grid.appendChild(buildHourLabels(axis, pxPerMin));
     var planes = el("div", "planecols");
     planes.style.height = ((axis.endMin - axis.startMin) * pxPerMin) + "px";
     planes.appendChild(buildGridlines(axis, pxPerMin));
-    series.forEach(function (s) { planes.appendChild(buildPersonCol(s.events, viewDate, axis, pxPerMin, s.cls, bySubject, s.isMine, s.anchor)); });
+    series.forEach(function (s) { planes.appendChild(buildPersonCol(s.sched, viewDate, axis, pxPerMin, s.cls, bySubject, s.isMine)); });
     if (isToday) {
       var nowLine = buildNowLine(axis, pxPerMin);
       if (nowLine) planes.appendChild(nowLine);
@@ -1799,18 +1997,6 @@ export function mountApp(root) {
     wrap.appendChild(grid);
     container.appendChild(wrap);
     fitEventSubText(planes);
-  }
-
-  function buildDayNav(viewDate, isToday) {
-    var nav = el("div", "daynav");
-    var prevBtn = el("button", "daynav-arrow", '<svg viewBox="0 0 24 24" fill="none"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>');
-    var nextBtn = el("button", "daynav-arrow", '<svg viewBox="0 0 24 24" fill="none"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>');
-    prevBtn.onclick = function () { S.compare.viewDate = addDays(S.compare.viewDate, -1); renderCompareBody(); };
-    nextBtn.onclick = function () { S.compare.viewDate = addDays(S.compare.viewDate, 1); renderCompareBody(); };
-    var label = el("button", "daynav-label", fmtDateLabel(viewDate) + (isToday ? " · Today" : ""));
-    label.onclick = openDateJumpModal;
-    nav.appendChild(prevBtn); nav.appendChild(label); nav.appendChild(nextBtn);
-    return nav;
   }
 
   function openDateJumpModal() {
@@ -1871,8 +2057,7 @@ export function mountApp(root) {
     var pxPerMin = 0.85; // same scale as the day view — full-size, not a thumbnail
     var totalH = (axis.endMin - axis.startMin) * pxPerMin;
     var today = new Date();
-    var mondayOffset = (today.getDay() + 6) % 7;
-    var monday = new Date(today); monday.setDate(today.getDate() - mondayOffset);
+    var monday = mondayOf(S.compare.viewDate);
     var order = [1, 2, 3, 4, 5];
 
     var wrap = el("div", "weekgrid");
@@ -1883,19 +2068,20 @@ export function mountApp(root) {
     var scroller = el("div", "weekscroll");
     order.forEach(function (day, idx) {
       var date = new Date(monday); date.setDate(monday.getDate() + idx);
-      var card = el("div", "daycard" + (series.length > 2 ? " wide" : ""));
+      var card = el("div", "daycard" + (series.length > 2 ? " wide" : "") + (classTermForDate(date) ? "" : " off"));
       var isToday = date.toDateString() === today.toDateString();
-      var dh = el("div", "dh", '<div class="dow' + (isToday ? " today" : "") + '">' + DOW_SHORT[day] + '</div><div class="dnum">' + date.getDate() + "</div>");
+      var dh = el("div", "dh" + (isToday ? " today" : ""), '<span class="dow">' + DOW_SHORT[day] + '</span><span class="dnum">' + date.getDate() + "</span>");
       card.appendChild(dh);
       var miniEl = el("div", "mini" + (series.length > 1 ? " dual" : ""));
       miniEl.style.height = totalH + "px";
       miniEl.appendChild(buildGridlines(axis, pxPerMin));
-      series.forEach(function (s) { miniEl.appendChild(buildPersonCol(s.events, date, axis, pxPerMin, s.cls, bySubject, s.isMine, s.anchor)); });
+      series.forEach(function (s) { miniEl.appendChild(buildPersonCol(s.sched, date, axis, pxPerMin, s.cls, bySubject, s.isMine)); });
       card.appendChild(miniEl);
       scroller.appendChild(card);
     });
     wrap.appendChild(scroller);
     container.appendChild(wrap);
+    fitEventSubText(scroller);
   }
 
   // ---------- modal ----------
@@ -1917,9 +2103,22 @@ export function mountApp(root) {
   }
   function closeModal() { $("#modal-layer").classList.remove("show"); }
 
+  function onKey(e) {
+    if (!S.compare || $("#modal-layer").classList.contains("show")) return;
+    var tag = (e.target && e.target.tagName) || "";
+    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+    if (e.key === "ArrowLeft") { e.preventDefault(); stepView(-1); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); stepView(1); }
+  }
+  document.addEventListener("keydown", onKey);
+  function onModalKey(e) { if (e.key === "Escape" && $("#modal-layer").classList.contains("show")) closeModal(); }
+  document.addEventListener("keydown", onModalKey);
+
   init();
 
   return function cleanup() {
+    document.removeEventListener("keydown", onKey);
+    document.removeEventListener("keydown", onModalKey);
     if (authUnsub) { try { authUnsub(); } catch (e) {} }
     unsubs.forEach(function (u) { try { u(); } catch (e) {} });
     compareUnsubs.forEach(function (u) { try { u(); } catch (e) {} });
