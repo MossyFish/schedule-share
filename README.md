@@ -28,7 +28,7 @@ A schedule can be added two ways:
   to look like a course code (e.g. "CS 145"), and everything is limited to
   Monday through Friday.
 - Upload a screenshot of your schedule. This is sent to a server route
-  (`app/api/parse-schedule/route.js`) that calls the Gemini API to read the
+  (`app/api/parse-schedule/route.js`) that sends it to a vision model on Hack Club AI to read the
   image and return the same structured class list.
 
 Schedules are kept per term (Fall 2026 and Winter 2027 for now, listed in
@@ -48,7 +48,7 @@ business/econ is amber, anything unrecognized is gray.
 ## Deployment
 
 Hosted on Vercel, connected to this GitHub repo. Pushing to `main` deploys
-automatically. Firebase (Auth + Firestore) and the Gemini API key are
+automatically. Firebase (Auth + Firestore) and the Hack Club AI key (`HACKCLUB_AI_API_KEY`) are
 configured through environment variables in the Vercel project settings.
 
 ## Using it
@@ -62,10 +62,10 @@ configured through environment variables in the Vercel project settings.
 ## Running locally
 
 You'll need your own Firebase project (Authentication with Email/Password
-enabled, and a Firestore database) and a Gemini API key.
+enabled, and a Firestore database) and a Hack Club AI key.
 
 1. Copy `.env.local.example` to `.env.local` and fill in the Firebase and
-   Gemini values.
+   Hack Club AI values.
 2. `npm install`
 3. `npm run dev`, then open http://localhost:3000.
 

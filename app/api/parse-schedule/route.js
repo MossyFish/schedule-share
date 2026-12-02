@@ -23,9 +23,9 @@ export async function POST(request) {
     return NextResponse.json({ error: "Sign in required." }, { status: 401 });
   }
 
-  const apiKey = process.env.OPENROUTER_API_KEY;
+  const apiKey = process.env.HACKCLUB_AI_API_KEY;
   if (!apiKey) {
-    return NextResponse.json({ error: "OpenRouter API key not configured on the server." }, { status: 500 });
+    return NextResponse.json({ error: "HACKCLUB_AI_API_KEY is not set on the server." }, { status: 500 });
   }
 
   let form;
@@ -48,15 +48,11 @@ export async function POST(request) {
     return NextResponse.json({ error: "Couldn't read that image file. Try a different one." }, { status: 400 });
   }
 
-  // OpenRouter fronts whichever model OPENROUTER_MODEL names with one
-  // OpenAI-compatible endpoint, so swapping providers later is an env var
-  // change, not a rewrite of this route. Defaults to a :free vision model —
-  // usable at a $0 balance, no card — since paid models fail outright with
-  // no credits behind the key. The free lineup rotates on OpenRouter's own
-  // schedule; if this one's retired, swap in another from
-  // openrouter.ai/collections/free-models that lists image input support.
-  const model = process.env.OPENROUTER_MODEL || "inclusionai/ling-3.0-flash-vl:free";
-  const url = "https://openrouter.ai/api/v1/chat/completions";
+  // Hack Club AI (ai.hackclub.com) serves an OpenAI-compatible chat
+  // completions endpoint in front of many models, so switching models is
+  // just HACKCLUB_AI_MODEL. Any vision model from its /models list works.
+  const model = process.env.HACKCLUB_AI_MODEL || "google/gemini-omni-1.2-flash";
+  const url = "https://ai.hackclub.com/proxy/v1/chat/completions";
 
   let orRes;
   try {
@@ -65,10 +61,6 @@ export async function POST(request) {
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${apiKey}`,
-        // OpenRouter's own dashboard attributes usage by these; harmless to
-        // send, not required.
-        "HTTP-Referer": process.env.NEXT_PUBLIC_SITE_URL || "https://schedule-share.vercel.app",
-        "X-Title": "Schedule Share",
       },
       body: JSON.stringify({
         model,
@@ -83,19 +75,19 @@ export async function POST(request) {
         ],
         max_tokens: 8192,
         // No response_format: it maps to differently-strict JSON modes across
-        // the providers OpenRouter can route to, some of which reject a
+        // the providers behind the proxy, some of which reject a
         // top-level array. The prompt already demands JSON-only, and the
         // fallback regex below catches everything short of that.
       }),
     });
   } catch (e) {
-    return NextResponse.json({ error: "Couldn't reach OpenRouter." }, { status: 502 });
+    return NextResponse.json({ error: "Couldn't reach the schedule reader." }, { status: 502 });
   }
 
   if (!orRes.ok) {
     const errText = await orRes.text().catch(() => "");
     return NextResponse.json(
-      { error: "OpenRouter request failed (" + orRes.status + "): " + errText.slice(0, 300) },
+      { error: "Schedule reader request failed (" + orRes.status + "): " + errText.slice(0, 300) },
       { status: 502 }
     );
   }
@@ -104,7 +96,7 @@ export async function POST(request) {
   try {
     data = await orRes.json();
   } catch (e) {
-    return NextResponse.json({ error: "OpenRouter sent back something unreadable. Please try again." }, { status: 502 });
+    return NextResponse.json({ error: "The schedule reader sent back something unreadable. Please try again." }, { status: 502 });
   }
   const text = data?.choices?.[0]?.message?.content || "";
   const finishReason = data?.choices?.[0]?.finish_reason;
@@ -123,9 +115,7 @@ export async function POST(request) {
     }
   }
   if (!Array.isArray(parsed)) {
-    // OpenAI-style finish reasons, which is what every provider behind
-    // OpenRouter's chat completions endpoint reports, Gemini included now
-    // that it's reached through here rather than called directly.
+    // OpenAI-style finish reason for a reply cut off at max_tokens.
     const hint = finishReason === "length"
       ? "That schedule had too many classes to read in one pass. Try cropping the screenshot to fewer days at a time."
       : "Couldn't read a schedule from that image. Try a clearer or less cluttered screenshot.";
